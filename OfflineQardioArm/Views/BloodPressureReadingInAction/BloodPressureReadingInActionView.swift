@@ -27,10 +27,7 @@ struct BloodPressureReadingInActionView : View {
         VStack {
             BloodPressureReadingView(reading: bluetoothController.bloodPressureReading)
             if bluetoothController.pairingProblem {
-                Text("Waiting for your QardioArm to pair. If iPhone shows a Bluetooth Pairing Request, tap Pair.")
-                    .font(.footnote)
-                    .foregroundStyle(.orange)
-                    .multilineTextAlignment(.center)
+                PairingInstructionsView()
                     .padding()
             }
         }
