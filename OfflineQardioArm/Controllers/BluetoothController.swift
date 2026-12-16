@@ -10,19 +10,20 @@ import os
 import Foundation
 
 class BluetoothController: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
-    
+
     static let shared: BluetoothController = BluetoothController()
-    
+
     var simulateConnected: Bool = false
-    
-    let logger = Logger()
-    
+
+    let logger = Logger(subsystem: "OfflineQardioArm", category: "Bluetooth")
+
     var debugMode: Bool = true
-    
-    var listOfPeripherals: [CBPeripheral] = []
-    
+
     @Published var isBluetoothEnabled: Bool = false
     @Published var batteryLevel: UInt8 = 0 // Default value for battery level
+    /// False until the battery level has actually been received from the device,
+    /// so the UI doesn't warn about flat batteries when the level is simply unknown.
+    @Published var batteryLevelKnown: Bool = false
     @Published var connectedPeripheral: CBPeripheral?
     @Published var bloodPressureReading: BloodPressureReading = BloodPressureReading(
         systolic: 0,
@@ -31,19 +32,102 @@ class BluetoothController: NSObject, ObservableObject, CBCentralManagerDelegate,
         pulseRate: 0,
         bloodPressureReadingProgress: .notStarted
     )
+    /// In-app diagnostic log, shown in Settings > Bluetooth Log, so issues can be
+    /// captured on a real device without Xcode attached.
+    @Published private(set) var debugLog: [String] = []
+    private let maxDebugLogLines = 500
+    private let logTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss.SSS"
+        return formatter
+    }()
+
     private var onSuccessfulReading: ((BloodPressureReading) -> Void)?
-    
+
     private var centralManager: CBCentralManager!
-    
+
+    /// Peripheral we have asked to connect to but which has not connected yet.
+    /// CoreBluetooth requires a strong reference to be held while connecting.
+    private var pendingPeripheral: CBPeripheral?
+
     private var characteristic: CBCharacteristic?
     private var readingCharacteristic: CBCharacteristic?
-    
+    private var batteryCharacteristic: CBCharacteristic?
+
+    /// The QardioArm only allows subscriptions and commands over an encrypted (bonded) link.
+    /// On a phone that has never bonded with the cuff, the first attempts fail with
+    /// "Authentication/Encryption is insufficient", which makes iOS start pairing. We retry
+    /// for a while so the operation succeeds once pairing completes.
+    @Published var pairingProblem: Bool = false
+    private var securityRetries: [CBUUID: Int] = [:]
+    private let maxSecurityRetries = 8
+    private let securityRetryDelay: TimeInterval = 2.0
+    private var startCommandRetries = 0
+
+    private static let bloodPressureServiceUUID = CBUUID(string: QardioArmBluetoothDevice.bloodPressureServiceString)
+    private static let batteryServiceUUID = CBUUID(string: QardioArmBluetoothDevice.batteryServiceString)
+    private static let measurementCharacteristicUUID = CBUUID(string: QardioArmBluetoothDevice.bloodPressureMeasurementCharacteristicString)
+    private static let batteryLevelCharacteristicUUID = CBUUID(string: QardioArmBluetoothDevice.batteryServiceLevelCharacteristicString)
+
     override init() {
         super.init()
         centralManager = CBCentralManager(delegate: self, queue: nil)
-        
     }
-    
+
+    // MARK: - Diagnostics
+
+    func log(_ message: String, level: OSLogType = .default) {
+        logger.log(level: level, "\(message, privacy: .public)")
+        let line = "\(logTimeFormatter.string(from: Date())) \(message)"
+        let append = { [weak self] in
+            guard let self else { return }
+            self.debugLog.append(line)
+            if self.debugLog.count > self.maxDebugLogLines {
+                self.debugLog.removeFirst(self.debugLog.count - self.maxDebugLogLines)
+            }
+        }
+        if Thread.isMainThread { append() } else { DispatchQueue.main.async(execute: append) }
+    }
+
+    func clearDebugLog() {
+        debugLog.removeAll()
+    }
+
+    private static func hex(_ data: Data) -> String {
+        data.map { String(format: "%02X", $0) }.joined(separator: " ")
+    }
+
+    private static func describe(_ properties: CBCharacteristicProperties) -> String {
+        var names: [String] = []
+        if properties.contains(.read) { names.append("read") }
+        if properties.contains(.write) { names.append("write") }
+        if properties.contains(.writeWithoutResponse) { names.append("writeNoResp") }
+        if properties.contains(.notify) { names.append("notify") }
+        if properties.contains(.indicate) { names.append("indicate") }
+        if properties.contains(.authenticatedSignedWrites) { names.append("signedWrite") }
+        if properties.contains(.notifyEncryptionRequired) { names.append("notifyEncReq") }
+        if properties.contains(.indicateEncryptionRequired) { names.append("indicateEncReq") }
+        return names.isEmpty ? "none" : names.joined(separator: ",")
+    }
+
+    private static func isSecurityError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        guard nsError.domain == CBATTErrorDomain else { return false }
+        switch CBATTError.Code(rawValue: nsError.code) {
+        case .insufficientAuthentication, .insufficientEncryption, .insufficientEncryptionKeySize, .insufficientAuthorization:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func describe(_ error: Error) -> String {
+        let nsError = error as NSError
+        return "\(nsError.localizedDescription) [\(nsError.domain) \(nsError.code)]"
+    }
+
+    // MARK: - State
+
     func getDeviceName() -> String {
         if simulateConnected {
             return "QardioArm"
@@ -51,54 +135,53 @@ class BluetoothController: NSObject, ObservableObject, CBCentralManagerDelegate,
             return self.connectedPeripheral?.name ?? ""
         }
     }
-    
+
     /*
      Check if the device is successfully connected. This also includes querying the characteristics.
      */
     func isDeviceConnected() -> Bool {
-        return (self.connectedPeripheral != nil && self.characteristic != nil) || simulateConnected
+        return (self.connectedPeripheral?.state == .connected && self.characteristic != nil) || simulateConnected
     }
-    
-    /*
-        Bluetooth Peripheral Related
-     */
+
+    private func resetConnectionState() {
+        connectedPeripheral = nil
+        pendingPeripheral = nil
+        characteristic = nil
+        readingCharacteristic = nil
+        batteryCharacteristic = nil
+        batteryLevelKnown = false
+        batteryLevel = 0
+        securityRetries = [:]
+        startCommandRetries = 0
+    }
+
+    // MARK: - Peripheral delegate
+
     func peripheral(
         _ peripheral: CBPeripheral,
         didDiscoverServices error: (any Error)?
     ) {
         if let error = error {
-            logger.error("Error discovering services: \(error.localizedDescription)")
+            log("Error discovering services: \(Self.describe(error))", level: .error)
             return
         }
-        
-        guard let services = peripheral.services else { return }
-        
+
+        guard let services = peripheral.services else {
+            log("No services returned", level: .error)
+            return
+        }
+
+        log("Discovered \(services.count) service(s): \(services.map { $0.uuid.uuidString }.joined(separator: ", "))")
         for service in services {
-            logger.info("Discovered service: \(service.uuid)")
             switch service.uuid {
-            case CBUUID(string: QardioArmBluetoothDevice.bloodPressureServiceString): // Blood Pressure Service UUID
-                logger.info("Blood Pressure Service found")
-                // Discover characteristics for Blood Pressure Service
-                peripheral.discoverCharacteristics(nil, for: service) // Discover all characteristics
-            case CBUUID(string: QardioArmBluetoothDevice.batteryServiceString): // Battery Service UUID
-                print("Battery Service found")
-                // Discover characteristics for Battery Service
+            case Self.bloodPressureServiceUUID, Self.batteryServiceUUID:
                 peripheral.discoverCharacteristics(nil, for: service) // Discover all characteristics
             default:
-//                logger.warning("Unknown service UUID: \(service.uuid)")
-                // You can handle other services here if needed
-                // peripheral.discoverCharacteristics(nil, for: service)
                 break
             }
-            
-//            if debugMode {
-//                for service in services {
-//                    logger.debug("Service UUID: \(service.uuid)")
-//                    peripheral.discoverCharacteristics(nil, for: service)
-//                }
-//            }
         }
     }
+
     func peripheral(
         _ peripheral: CBPeripheral,
         didUpdateValueFor characteristic: CBCharacteristic,
@@ -106,106 +189,88 @@ class BluetoothController: NSObject, ObservableObject, CBCentralManagerDelegate,
     )
     {
         if let error = error {
-            logger.error("Error updating value for characteristic \(characteristic.uuid): \(error.localizedDescription)")
+            log("Error reading value for \(characteristic.uuid): \(Self.describe(error))", level: .error)
             return
         }
-        
-        guard let data = characteristic.value else { return }
-        
-        // Handle the received data based on the characteristic UUID
-        
-        
+
+        guard let data = characteristic.value else {
+            log("Value update with no data for \(characteristic.uuid)")
+            return
+        }
+
+        log("<- \(characteristic.uuid): \(Self.hex(data))")
+
         switch characteristic.uuid {
-        case CBUUID(string: QardioArmBluetoothDevice.bloodPressureMeasurementCharacteristicString): // Blood Pressure Measurement Characteristic UUID
-            logger.trace("Received Blood Pressure Measurement data: \(data)")
-            // Parse the data as needed, e.g., convert to BloodPressureReading model
-            // For example, let's assume the data is in a specific format:
-            if data.count >= 6 {
-                // Assuming the data format is:
-                // [Systolic (2 bytes), Diastolic (2 bytes), Atrial Pressure (2 bytes), Pulse Rate (2 bytes)]
-                
-                // Try get the values, because they may not always be there
-                //     Systolic is the first 1 bytes, then diastolic is 3, arterialPressure is 5, and pulseRate is 7
+        case Self.measurementCharacteristicUUID: // Blood Pressure Measurement Characteristic UUID
+            if data.count >= 7 {
                 // Blood pressure reading format is (bytes): Flags (1), Systolic (2), Diastolic (2), Arterial Pressure(2), Pulse Rate (2), Measurement Status (2)
                 let flags = data[0]
-                
-                let systolicData = data.subdata(in: 1..<3)
-                let systolic = systolicData.withUnsafeBytes { $0.load(as: UInt16.self) }
-                let diastolicData = data.subdata(in: 3..<5)
-                let diastolic = diastolicData.withUnsafeBytes { $0.load(as: UInt16.self) }
-                let atrialPressureData = data.subdata(in: 5..<7)
-                let atrialPressure = atrialPressureData.withUnsafeBytes { $0.load(as: UInt16.self) }
-                
+
+                let systolic = Self.uint16LE(data, at: 1)
+                let diastolic = Self.uint16LE(data, at: 3)
+                let atrialPressure = Self.uint16LE(data, at: 5)
+
                 // Pulse Rate is optional, so we check if it exists
-                // If pulse rate is not provided, we can set it to a default value
-                // Assuming pulse rate is the next 2 bytes after atrial pressure
                 var pulseRate: UInt16 = 0
                 var bloodPressureReadingProgress: BloodPressureReadingProgress = .started
-                if (data.count > 7) {
-                    let pulseRateData = data.subdata(in: 7..<9)
-                    pulseRate = pulseRateData.withUnsafeBytes { $0.load(as: UInt16.self) }
+                if (data.count >= 9) {
+                    pulseRate = Self.uint16LE(data, at: 7)
                     if flags == 20 {
-                        // If flags indicate that the pulse rate is not present, we set it to 0
+                        // Flags 0x14: pulse rate + measurement status present = final reading
                         bloodPressureReadingProgress = .completed
                     } else {
                         bloodPressureReadingProgress = .failed
                     }
                     if (systolic > 200) {
-                        logger.error("Errored because the systolic rate is above 200mmHg \(systolic)")
+                        log("Reading failed because the systolic rate is above 200mmHg (\(systolic))", level: .error)
                         bloodPressureReadingProgress = .failed
                     }
-                    
-                    if (data.count > 9) {
-                        let measurementStatusData = data.subdata(in: 9..<11)
-                        
-                        let measurementStatus = measurementStatusData.withUnsafeBytes { $0.load(as: UInt16.self) }
-                        print(measurementStatus)
+
+                    if (data.count >= 11) {
+                        let measurementStatus = Self.uint16LE(data, at: 9)
+                        log("Measurement status: 0x\(String(format: "%04X", measurementStatus))")
                     }
                 }
-                
+
                 self.bloodPressureReading.systolic = systolic
                 self.bloodPressureReading.diastolic = diastolic
                 self.bloodPressureReading.atrialPressure = atrialPressure
                 self.bloodPressureReading.pulseRate = pulseRate
-                
+
                 if (self.bloodPressureReading.bloodPressureReadingProgress != .completed && self.bloodPressureReading.bloodPressureReadingProgress != .savedToHealthKit){
                     self.bloodPressureReading.bloodPressureReadingProgress = bloodPressureReadingProgress
                 }
-                
-                logger.debug("Flags: \(flags)")
-                logger.trace("Blood Pressure Reading: Systolic: \(systolic) mmHg, Diastolic: \(diastolic) mmHg, Atrial Pressure: \(atrialPressure) mmHg, Pulse Rate: \(pulseRate) bpm")
-                
+
+                log("Flags: \(flags) Systolic: \(systolic) Diastolic: \(diastolic) MAP: \(atrialPressure) Pulse: \(pulseRate) -> \(bloodPressureReadingProgress)")
+
                 if (self.bloodPressureReading.bloodPressureReadingProgress == .completed) {
                     guard let onSuccessfulReading = self.onSuccessfulReading else {
                         return
                     }
                     onSuccessfulReading(self.bloodPressureReading)
                     self.bloodPressureReading.bloodPressureReadingProgress = .completed
-                    
                 }
             } else {
-                logger.error("Received data is not in the expected format.")
+                log("Measurement data is shorter than expected (\(data.count) bytes)", level: .error)
             }
-        case CBUUID(string: QardioArmBluetoothDevice.batteryServiceLevelCharacteristicString): // Battery Level Characteristic UUID
-            logger.debug("Received Battery Level data: \(data)")
-            // Parse the battery level data
+        case Self.batteryLevelCharacteristicUUID: // Battery Level Characteristic UUID
             if let batteryLevel = data.first {
-                print("Battery Level: \(batteryLevel)%")
-                // Update the battery level in the QardioArmBluetoothDevice model
+                log("Battery level: \(batteryLevel)%")
                 self.batteryLevel = batteryLevel
+                self.batteryLevelKnown = true
             } else {
-                logger.debug("Battery Level data is not available.")
+                log("Battery level data is empty")
             }
-        case CBUUID(string: "2902"): // Battery Service UUID
-            logger.debug("Received data for Client Characteristic Configuration Descriptor: \(data)")
-            // Handle the descriptor data if needed
-            logger.debug("Descriptor UUID: \(characteristic.uuid)")
-            logger.debug("Descriptor Value: \(data.map { String(format: "%02X", $0) }.joined())")
         default:
-            logger.warning("Received data for unknown characteristic: \(characteristic.uuid)")
+            log("Data for unhandled characteristic \(characteristic.uuid)")
         }
     }
-    
+
+    private static func uint16LE(_ data: Data, at offset: Int) -> UInt16 {
+        let start = data.startIndex + offset
+        return UInt16(data[start]) | (UInt16(data[start + 1]) << 8)
+    }
+
     func peripheral(
         _ peripheral: CBPeripheral,
         didWriteValueFor characteristic: CBCharacteristic,
@@ -213,265 +278,255 @@ class BluetoothController: NSObject, ObservableObject, CBCentralManagerDelegate,
     )
     {
         if let error = error {
-            logger.error("Error writing value for characteristic \(characteristic.uuid): \(error.localizedDescription)")
-        } else {
-            logger.info("Successfully wrote value for characteristic: \(characteristic.uuid)")
-            // Optionally, you can read the value back if needed
-//            peripheral.readValue(for: self.readingCharacteristic!)
-            // print all of characteristic
-            
-            logger.info("Characteristic UUID: \(characteristic.uuid)")
-            if let value = characteristic.value {
-                logger.info("Characteristic Value: \(value.map { String(format: "%02X", $0) }.joined())")
-            } else {
-                logger.warning("Characteristic Value is nil")
+            log("Write to \(characteristic.uuid) FAILED: \(Self.describe(error))", level: .error)
+            if Self.isSecurityError(error),
+               bloodPressureReading.bloodPressureReadingProgress == .started,
+               startCommandRetries < maxSecurityRetries {
+                startCommandRetries += 1
+                pairingProblem = true
+                log("Cuff needs an encrypted link; retrying start in \(securityRetryDelay)s (attempt \(startCommandRetries)/\(maxSecurityRetries))")
+                DispatchQueue.main.asyncAfter(deadline: .now() + securityRetryDelay) { [weak self] in
+                    guard let self, self.bloodPressureReading.bloodPressureReadingProgress == .started else { return }
+                    self.writeCommand(QardioArmBluetoothDevice.bloodPressureFeatureStartReadingValue, name: "start reading (retry)")
+                }
+            } else if bloodPressureReading.bloodPressureReadingProgress == .started {
+                // Don't leave the user staring at "measuring" forever.
+                bloodPressureReading.bloodPressureReadingProgress = .failed
             }
-            
-            
+        } else {
+            log("Write to \(characteristic.uuid) acknowledged")
+            startCommandRetries = 0
+            pairingProblem = false
         }
     }
+
     func peripheral(
         _ peripheral: CBPeripheral,
         didDiscoverCharacteristicsFor service: CBService,
         error: (any Error)?
     ) {
-        logger.debug("Discovered characteristics for service: \(service.uuid)")
         if let error = error {
-            logger.error("Error discovering characteristics: \(error.localizedDescription)")
+            log("Error discovering characteristics for \(service.uuid): \(Self.describe(error))", level: .error)
             return
         }
-        
+
         guard let characteristics = service.characteristics else { return }
         for characteristic in characteristics {
-            logger.debug("Discovered characteristic: \(characteristic.uuid)")
+            log("Service \(service.uuid) char \(characteristic.uuid) [\(Self.describe(characteristic.properties))]")
             switch characteristic.uuid {
-            case QardioArmBluetoothDevice.bloodPressureFeatureCharacteristicId: // Blood Pressure Measurement Characteristic UUID
-                logger.debug("Blood Pressure Measurement Characteristic found")
-                peripheral.setNotifyValue(true, for: characteristic) // Subscribe to notifications
-                logger.debug("Subscribed to Blood Pressure Measurement Characteristic")
+            case QardioArmBluetoothDevice.bloodPressureFeatureCharacteristicId: // Qardio control characteristic, used to start/stop readings
                 self.characteristic = characteristic // Store the characteristic for later use
-            case CBUUID(string: QardioArmBluetoothDevice.bloodPressureMeasurementCharacteristicString): // Blood Pressure Service UUID
-                logger.debug("Pressure reading Characteristic found")
+                subscribeIfSupported(peripheral, characteristic)
+            case Self.measurementCharacteristicUUID: // Blood Pressure Measurement (indicate)
                 self.readingCharacteristic = characteristic
-                peripheral.setNotifyValue(true, for: characteristic) // Subscribe to notifications
-            case CBUUID(string: QardioArmBluetoothDevice.batteryServiceLevelCharacteristicString): // Battery Level Characteristic UUID
-                logger.debug("Battery Level Characteristic found")
-                peripheral.setNotifyValue(true, for: characteristic) // Subscribe to notifications
-            case CBUUID(string: "2902"): // Battery Service UUID
-                logger.debug("Client Characteristic Configuration Descriptor found")
-                peripheral.setNotifyValue(true, for: characteristic) // Subscribe to notifications
+                subscribeIfSupported(peripheral, characteristic)
+            case Self.batteryLevelCharacteristicUUID: // Battery Level
+                self.batteryCharacteristic = characteristic
+                // Don't rely on a notification arriving: many devices only notify when the
+                // level changes, so explicitly read the current value as well.
+                if characteristic.properties.contains(.read) {
+                    log("-> read battery level")
+                    peripheral.readValue(for: characteristic)
+                }
+                subscribeIfSupported(peripheral, characteristic)
             default:
-                print("Unknown characteristic UUID: \(characteristic.uuid)")
                 break
             }
         }
-        
-        
-        if debugMode {
-            logger.debug("Service UUID: \(service.uuid)")
-            for characteristic in service.characteristics ?? [] {
-                logger.debug("\(service.uuid): \(characteristic.uuid)")
-            }
-        }
-        
+        // Publish the change so views re-evaluate isDeviceConnected()
+        objectWillChange.send()
     }
 
-    
+    private func subscribeIfSupported(_ peripheral: CBPeripheral, _ characteristic: CBCharacteristic) {
+        if characteristic.properties.contains(.notify) || characteristic.properties.contains(.indicate) {
+            log("-> subscribe \(characteristic.uuid)")
+            peripheral.setNotifyValue(true, for: characteristic)
+        }
+    }
+
     func peripheral(
         _ peripheral: CBPeripheral,
         didUpdateNotificationStateFor characteristic: CBCharacteristic,
         error: (any Error)?
     ) {
         if let error = error {
-            logger.error("Error updating notification state for characteristic \(characteristic.uuid): \(error.localizedDescription)")
+            log("Subscribe to \(characteristic.uuid) FAILED: \(Self.describe(error))", level: .error)
+            let attempts = securityRetries[characteristic.uuid, default: 0]
+            if Self.isSecurityError(error), attempts < maxSecurityRetries {
+                securityRetries[characteristic.uuid] = attempts + 1
+                pairingProblem = true
+                log("Cuff needs an encrypted link; retrying subscribe to \(characteristic.uuid) in \(securityRetryDelay)s (attempt \(attempts + 1)/\(maxSecurityRetries))")
+                DispatchQueue.main.asyncAfter(deadline: .now() + securityRetryDelay) { [weak self, weak peripheral] in
+                    guard let self, let peripheral, peripheral.state == .connected,
+                          peripheral === self.connectedPeripheral else { return }
+                    peripheral.setNotifyValue(true, for: characteristic)
+                }
+            }
         } else {
-            logger.debug("Notification state updated for characteristic: \(characteristic.uuid), isNotifying: \(characteristic.isNotifying)")
+            log("Subscribed to \(characteristic.uuid): isNotifying=\(characteristic.isNotifying)")
+            securityRetries[characteristic.uuid] = nil
+            pairingProblem = false
         }
     }
-     
-    
-    
-    private func convertToHex(_ value: UInt16) -> String {
-        return String(format: "%04X", value)
+
+    func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        log("Peripheral ready for write without response")
     }
-    // Convert a string to bytes
-    private func stringToBytes(_ value: String) -> [UInt8]? {
-        guard let hexValue = UInt16(value, radix: 16) else { return nil }
-        return [UInt8(hexValue >> 8), UInt8(hexValue & 0xFF)]
-    }
-    
-    // Convert a ushort to bytes
-    private func ushortToBytes(_ value: UInt16) -> [UInt8] {
-        return [UInt8(value >> 8), UInt8(value & 0xFF)]
-    }
-    // Convert decimal 497 to UInt8
-    private func decimalToUInt8(_ value: UInt16) -> UInt8 {
-        return UInt8(value & 0xFF)
-    }
+
+    // MARK: - Commands
+
     func hexToData(_ value: UInt16, bigEndian: Bool = true) -> Data {
         return withUnsafeBytes(of: bigEndian ? value.bigEndian : value.littleEndian) { Data($0) }
     }
-    
-    
+
+    private func writeCommand(_ value: UInt16, name: String) {
+        guard let peripheral = connectedPeripheral, let characteristic = self.characteristic else {
+            log("Cannot send \(name): device not ready", level: .error)
+            return
+        }
+        let data = hexToData(value, bigEndian: false)
+        // Use the write type the characteristic actually supports.
+        let type: CBCharacteristicWriteType = characteristic.properties.contains(.write) ? .withResponse : .withoutResponse
+        log("-> \(name) \(characteristic.uuid): \(Self.hex(data)) (\(type == .withResponse ? "with" : "without") response)")
+        peripheral.writeValue(data, for: characteristic, type: type)
+    }
+
     func startReading(onSuccessfulReading: ((BloodPressureReading) -> Void)?) {
         if self.isDeviceConnected() {
-            logger.debug("Reading from connected peripheral: \(self.connectedPeripheral?.name ?? "Unknown")")
-            logger.trace("Peripheral Identifier: \(self.connectedPeripheral?.identifier.uuidString ?? "Unknown")")
-            logger.trace("Is Connected? \(self.connectedPeripheral?.state == .connected ? "Yes" : "No")")
-            
-            logger.trace("Writing value to characteristic: \(String(describing: self.characteristic?.uuid))")
             self.onSuccessfulReading = onSuccessfulReading
+            startCommandRetries = 0
             bloodPressureReading.bloodPressureReadingProgress = .started
-            connectedPeripheral?.writeValue(hexToData(QardioArmBluetoothDevice.bloodPressureFeatureStartReadingValue, bigEndian: false), for: self.characteristic!, type: .withResponse)
+            writeCommand(QardioArmBluetoothDevice.bloodPressureFeatureStartReadingValue, name: "start reading")
         } else {
-            logger.warning("No connected peripheral to read from.")
+            log("Start reading requested but no device is connected", level: .error)
         }
     }
-    
+
     func stopReading() {
         if self.isDeviceConnected() {
-            logger.debug("Stopping reading from connected peripheral: \(self.connectedPeripheral?.name ?? "Unknown")")
-            connectedPeripheral?.writeValue(hexToData(QardioArmBluetoothDevice.bloodPressureFeatureStopReadingValue, bigEndian: false), for: self.characteristic!, type: .withResponse)
+            writeCommand(QardioArmBluetoothDevice.bloodPressureFeatureStopReadingValue, name: "stop reading")
             bloodPressureReading.bloodPressureReadingProgress = .notStarted
         }
     }
-    
+
+    // MARK: - Central
+
     func scanForPeripherals() {
-        if isBluetoothEnabled {
-            listOfPeripherals = []
-            let services: [CBUUID] = [CBUUID(string: QardioArmBluetoothDevice.bloodPressureServiceString), CBUUID(string: QardioArmBluetoothDevice.batteryServiceString)]
-            // Battery and Blood Pressure Service UUID respectively
-            centralManager.scanForPeripherals(withServices: services, options: nil)
-        }
-    }
-    
-    func disconnectPeripheral() {
-        if let peripheral = connectedPeripheral {
-            centralManager.cancelPeripheralConnection(peripheral)
-            logger.info("Disconnected from peripheral: \(peripheral.name ?? "Unknown")")
-            connectedPeripheral = nil
-        } else {
-            logger.debug("No connected peripheral to disconnect from.")
-        }
-    }
-    
-    /*
-     
-     Core Bluetooth Central Manager Related
-     
-     */
-    func centralManager(_ didConnect: CBCentralManager,
-                        didConnect peripheral: CBPeripheral) {
-        
-        listOfPeripherals.append(peripheral)
-        guard let peripheralName = peripheral.name else {
-            logger.error("Connected peripheral has no name.")
+        guard isBluetoothEnabled, !centralManager.isScanning else { return }
+        guard pendingPeripheral == nil, connectedPeripheral == nil else { return }
+        let services: [CBUUID] = [Self.bloodPressureServiceUUID, Self.batteryServiceUUID]
+
+        // A cuff that is already connected to iOS (e.g. paired from Settings > Bluetooth, or held
+        // by another app) stops advertising, so scanning alone never finds it. Ask iOS first.
+        let systemConnected = centralManager.retrieveConnectedPeripherals(withServices: services)
+        log("Already connected to iOS: \(systemConnected.isEmpty ? "none" : systemConnected.map { $0.name ?? $0.identifier.uuidString }.joined(separator: ", "))")
+        if let qardio = systemConnected.first(where: { ($0.name ?? "").localizedCaseInsensitiveContains("Qardio") }) {
+            log("Using system-connected \(qardio.name ?? "QardioArm"); connecting")
+            pendingPeripheral = qardio
+            qardio.delegate = self
+            centralManager.connect(qardio, options: nil)
             return
         }
-        for peripherialInList in listOfPeripherals {
-            logger.debug("Peripheral in list: \(peripherialInList.name ?? "Unknown")")
-        }
-        if peripheralName.contains("Qardio") {
-            self.connectedPeripheral = peripheral
-            self.connectedPeripheral?.delegate = self
-            logger.info("Connected to peripheral: \(peripheral.name ?? "Unknown")")
-            peripheral.delegate = self
-            peripheral.discoverServices([CBUUID(string: QardioArmBluetoothDevice.bloodPressureServiceString), CBUUID(string: QardioArmBluetoothDevice.batteryServiceString)]) // Blood Pressure Service UUID
-        }
+
+        // The Qardio may advertise either service; devices are filtered further in didDiscover.
+        log("Scanning for QardioArm...")
+        centralManager.scanForPeripherals(withServices: services, options: nil)
     }
-    
-    
-    
-    func centralManager(_ didFailToConnect: CBCentralManager, peripheral: CBPeripheral, error: (any Error)?) {
-        if let error = error {
-            logger.error("Failed to connect to peripheral: \(error.localizedDescription)")
+
+    func disconnectPeripheral() {
+        if let peripheral = connectedPeripheral ?? pendingPeripheral {
+            log("Disconnecting from \(peripheral.name ?? "Unknown")")
+            centralManager.cancelPeripheralConnection(peripheral)
         } else {
-            logger.error("Failed to connect to peripheral: \(peripheral.name ?? "Unknown")")
+            log("No connected peripheral to disconnect from.")
         }
-        self.connectedPeripheral = nil
     }
-    
-    func centralManager(
-        _ central: CBCentralManager,
-        connectionEventDidOccur event: CBConnectionEvent,
-        for peripheral: CBPeripheral
-    ) {
-        
-        logger.info("Connection event occurred: \(event.rawValue) for peripheral: \(peripheral.name ?? "Unknown")")
+
+    /// Only accept devices that look like a QardioArm. Scanning for the Battery service alone
+    /// also matches headphones, watches etc., and connecting to one of those blocked the cuff.
+    private func isQardio(_ peripheral: CBPeripheral, advertisementData: [String: Any]) -> Bool {
+        let advertisedName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
+        let name = advertisedName ?? peripheral.name ?? ""
+        if name.localizedCaseInsensitiveContains("Qardio") {
+            return true
+        }
+        let advertisedServices = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
+        return advertisedServices.contains(Self.bloodPressureServiceUUID)
     }
-    
+
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String : Any], rssi RSSI: NSNumber) {
-        self.connectedPeripheral = peripheral
-        self.connectedPeripheral?.delegate = self
-        // Print peripheral name and identifier
-        
-        logger.debug("Peripheral Name : \(peripheral.name ?? "Unknown Peripheral")")
-        logger.debug("Peripheral Identifier : \(peripheral.identifier)")
-        // Connect to the peripheral
-        centralManager?.connect(peripheral, options: nil)
-        logger.debug("Connecting to peripheral: \(peripheral.name ?? "Unknown")")
-        // Stop scanning after discovering a peripheral
-        // This is optional, you can keep scanning if you want to discover more peripherals
-        // If you want to stop scanning after connecting to one peripheral, uncomment the next line
-        //
-        
-        centralManager?.stopScan()
-    }
-    
-    func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        switch central.authorization {
-        case .notDetermined:
-            print("Bluetooth authorization not determined.")
-        case .restricted:
-            print("Bluetooth authorization restricted.")
-        case .denied:
-            print("Bluetooth authorization denied.")
-        case .allowedAlways:
-            print("Bluetooth authorization allowed always.")
+        let advertisedName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
+        let services = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID])?.map { $0.uuidString }.joined(separator: ",") ?? "-"
+        guard isQardio(peripheral, advertisementData: advertisementData) else {
+            log("Ignoring \(advertisedName ?? peripheral.name ?? "unnamed") (services \(services))")
+            return
         }
+        guard pendingPeripheral == nil, connectedPeripheral == nil else { return }
+
+        log("Found \(advertisedName ?? peripheral.name ?? "unnamed") RSSI \(RSSI) services \(services); connecting")
+        central.stopScan()
+        pendingPeripheral = peripheral
+        peripheral.delegate = self
+        central.connect(peripheral, options: nil)
+    }
+
+    func centralManager(_ central: CBCentralManager,
+                        didConnect peripheral: CBPeripheral) {
+        log("Connected to \(peripheral.name ?? "Unknown") (\(peripheral.identifier.uuidString))")
+        pendingPeripheral = nil
+        connectedPeripheral = peripheral
+        peripheral.delegate = self
+        peripheral.discoverServices([Self.bloodPressureServiceUUID, Self.batteryServiceUUID])
+    }
+
+    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: (any Error)?) {
+        log("Failed to connect to \(peripheral.name ?? "Unknown"): \(error.map(Self.describe) ?? "no error")", level: .error)
+        resetConnectionState()
+        scanForPeripherals()
+    }
+
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: (any Error)?) {
+        log("Disconnected from \(peripheral.name ?? "Unknown"): \(error.map(Self.describe) ?? "normal")")
+        if bloodPressureReading.bloodPressureReadingProgress == .started {
+            bloodPressureReading.bloodPressureReadingProgress = .failed
+        }
+        resetConnectionState()
+        // Start looking again so the cuff reconnects the next time it is switched on.
+        scanForPeripherals()
+    }
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        log("Bluetooth state: \(central.state.rawValue), authorization: \(CBCentralManager.authorization.rawValue)")
         switch central.state {
-        case .unauthorized:
-            isBluetoothEnabled = false
-            break
-        case .unknown:
-            break
-        case .unsupported:
-            break
         case .poweredOn:
             isBluetoothEnabled = true
             scanForPeripherals()
-            break
-        case .poweredOff:
-            self.connectedPeripheral = nil
-            break
-        case .resetting:
-            self.connectedPeripheral = nil
-            break
-        default:
+        case .poweredOff, .resetting, .unauthorized, .unsupported:
             isBluetoothEnabled = false
+            resetConnectionState()
+        default:
+            break
         }
     }
 }
 
 extension BluetoothController {
-    
+
     static func controllerWithSampleData(reading: BloodPressureReading, batteryLevel: UInt8) -> BluetoothController {
-        
-        let bloodPressureReadingExample = BloodPressureReading(systolic: 120, diastolic: 60, atrialPressure: 80, pulseRate: 65, bloodPressureReadingProgress: .savedToHealthKit)
-        
         let bluetoothController = BluetoothController()
         bluetoothController.simulateConnected = true
         bluetoothController.batteryLevel = batteryLevel
+        bluetoothController.batteryLevelKnown = true
         bluetoothController.bloodPressureReading = reading
-        
+
         return bluetoothController
     }
     static func controllerWithNoSampleData(batteryLevel: UInt8) -> BluetoothController {
-        
         let bluetoothController = BluetoothController()
         bluetoothController.simulateConnected = true
         bluetoothController.batteryLevel = batteryLevel
-        
+        bluetoothController.batteryLevelKnown = true
+
         return bluetoothController
     }
 }

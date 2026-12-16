@@ -40,6 +40,7 @@ struct BloodPressureView : View {
                 Spacer()
                 Divider()
                 if (bluetoothController.isDeviceConnected() &&
+                    bluetoothController.batteryLevelKnown &&
                     bluetoothController.batteryLevel < 25) {
                     Text("Change your device's batteries, it might fail to take a reading.")
                         .foregroundStyle(.red)
