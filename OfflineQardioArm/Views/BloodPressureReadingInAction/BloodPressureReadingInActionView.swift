@@ -24,8 +24,12 @@ struct BloodPressureReadingInActionView : View {
     }
     
     var body: some View {
-        HStack {
-                BloodPressureReadingView(reading: bluetoothController.bloodPressureReading)
+        VStack {
+            BloodPressureReadingView(reading: bluetoothController.bloodPressureReading)
+            if bluetoothController.pairingProblem {
+                PairingInstructionsView()
+                    .padding()
+            }
         }
         .onAppear {
             bluetoothController.startReading(onSuccessfulReading: self.onSuccessfulReading(_:))

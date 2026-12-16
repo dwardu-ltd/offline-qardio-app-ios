@@ -17,6 +17,9 @@ struct SettingsView : View {
                         isConnected: bluetoothController.isDeviceConnected(),
                         batteryLevel: bluetoothController.batteryLevel
                     )
+                    NavigationLink("Bluetooth Log") {
+                        BluetoothLogView()
+                    }
                 }
                 Section(header: Text("Health App")) {
                     HealthAppAuthorisationStatusView()
