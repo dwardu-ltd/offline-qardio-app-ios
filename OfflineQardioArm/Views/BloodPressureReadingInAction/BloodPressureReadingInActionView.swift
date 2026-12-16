@@ -24,8 +24,15 @@ struct BloodPressureReadingInActionView : View {
     }
     
     var body: some View {
-        HStack {
-                BloodPressureReadingView(reading: bluetoothController.bloodPressureReading)
+        VStack {
+            BloodPressureReadingView(reading: bluetoothController.bloodPressureReading)
+            if bluetoothController.pairingProblem {
+                Text("Waiting for your QardioArm to pair. If iPhone shows a Bluetooth Pairing Request, tap Pair.")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+                    .multilineTextAlignment(.center)
+                    .padding()
+            }
         }
         .onAppear {
             bluetoothController.startReading(onSuccessfulReading: self.onSuccessfulReading(_:))
